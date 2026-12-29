@@ -503,9 +503,16 @@ static void yaftl_scan_user(struct yaftl *y, uint32_t blk, int first, uint32_t *
 
 	closed = yaftl_read_btoc(y, blk, 0, btoc);
 	if (closed == 1) {
+		for (p = 0; p < data_pages; p++)
+			if (btoc[p] >= y->total_pages)
+				break;
+	}
+	if (closed == 1 && p == data_pages) {
 		y->blk_flags[blk] |= YBF_CLOSED;
 		list = btoc;
 	} else {
+		if (closed == 1)
+			y->blk_flags[blk] |= YBF_CLOSED;
 		for (p = 0; p < data_pages; p++) {
 			ret = vfl_read(y->vfl, base + p, y->pagebuf, &sp);
 			if (ret == NAND_OK && (sp.type & YAFTL_PG_USER) && sp.lpn < y->total_pages) {
@@ -514,7 +521,7 @@ static void yaftl_scan_user(struct yaftl *y, uint32_t blk, int first, uint32_t *
 				continue;
 			}
 			list[p] = YAFTL_VPN_NONE;
-			if (first) {
+			if (closed != 1 && first) {
 				used = p;
 				break;
 			}
@@ -655,8 +662,11 @@ int yaftl_restore(struct yaftl *y)
 		 */
 		for (p = 0; p < data_pages; p++) {
 			ret = vfl_read(y->vfl, base + p, y->pagebuf, &sp);
-			if (ret == NAND_BLANK)
+			if (ret == NAND_BLANK) {
+				if (p + 1 < y->vfl->g.banks)
+					continue;
 				break;
+			}
 			if (ret != NAND_OK)
 				continue;
 			if ((sp.type & YAFTL_PG_INDEX) && sp.lpn >= y->toc_array_len)
@@ -1220,15 +1230,10 @@ static int yaftl_gc_block(struct yaftl *y, uint32_t blk)
 	int ret;
 
 	if (y->valid[blk]) {
-		if (y->blk_flags[blk] & YBF_CLOSED) {
-			if (yaftl_read_btoc(y, blk, 0, y->gc_btoc) != 1)
-				goto leave;
-		} else {
-			for (p = 0; p < data_pages; p++) {
-				ret = vfl_read(y->vfl, base + p, y->gcbuf, &sp);
-				y->gc_btoc[p] = ret == NAND_OK && (sp.type & YAFTL_PG_USER) ?
-						sp.lpn : YAFTL_VPN_NONE;
-			}
+		for (p = 0; p < data_pages; p++) {
+			ret = vfl_read(y->vfl, base + p, y->gcbuf, &sp);
+			y->gc_btoc[p] = ret == NAND_OK && (sp.type & YAFTL_PG_USER) ?
+					sp.lpn : YAFTL_VPN_NONE;
 		}
 		/*
 		 * In the order of their logical pages, so that those of one

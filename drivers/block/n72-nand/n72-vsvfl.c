@@ -32,14 +32,14 @@ static int vfl_cxt_intact(const uint8_t *cxt)
 /* [V8] The physical block, on its CE, of block @vblock of virtual bank @vbank. */
 static uint32_t vfl_bank_block(const struct nand_geom *g, uint32_t vbank, uint32_t vblock)
 {
-	return 2 * vblock + (vbank / g->chip_enables) % 2;
+	return g->ce_banks * vblock + (vbank / g->chip_enables) % g->ce_banks;
 }
 
 /* [V9] The reserve block that entry @idx of a pool map is about. */
 static uint32_t vfl_pool_block(const struct vfl *v, uint32_t idx)
 {
-	return 2 * (v->pool_start + idx % v->reserved_per_bank) +
-	       (idx / v->reserved_per_bank) % 2;
+	return v->g.ce_banks * (v->pool_start + idx % v->reserved_per_bank) +
+	       (idx / v->reserved_per_bank) % v->g.ce_banks;
 }
 
 /*
@@ -217,66 +217,26 @@ static int vfl_find_cxt(struct vfl *v, uint32_t ce, uint32_t first_block)
 	return 0;
 }
 
-/* bit set means good in DEVICEINFOBBT (OpenIBoot's vfl_is_good_block) */
-static int vfl_bbt_good(const uint8_t *bbt, uint32_t blk)
-{
-	return (bbt[blk / 8] >> (blk % 8)) & 1;
-}
-
-/*
- * DEVICEINFOBBT: a special page in the last tenth of a CE's blocks, data at
- * 0x38, 512 bytes. 0 or -1.
- */
-static int vfl_read_bbt(struct vfl *v, uint32_t ce, uint8_t bbt[512])
-{
-	uint32_t blk, lowest = v->g.ce_blocks - v->g.ce_blocks / 10;
-	uint8_t meta[NAND_META_BYTES];
-
-	for (blk = v->g.ce_blocks - 1; blk >= lowest; blk--) {
-		if (v->ops->read_page(v->ops->ctx, ce, blk * v->g.pages_per_block,
-				      v->pagebuf, meta) != 0)
-			continue;
-		if (memcmp(v->pagebuf, "DEVICEINFOBBT\0\0\0", 16))
-			continue;
-		memcpy(bbt, v->pagebuf + 0x38, 512);
-		return 0;
-	}
-	return -1;
-}
-
 /* [V9] Work a CE's pool map into its table of stand-ins. 0 or -1. */
 static int vfl_load_pool(struct vfl *v, uint32_t ce, const uint8_t *cxt)
 {
 	uint32_t n = v->g.ce_banks * v->reserved_per_bank, i, e, r;
 	uint16_t *t = v->stand_in[ce];
-	uint8_t bbt[512];
-	int have_bbt = vfl_read_bbt(v, ce, bbt) == 0;
 
-	if (!have_bbt)
-		LOG(v->ops, "vfl: CE%u: no DEVICEINFOBBT, using the pool map alone\n", ce);
-
-	/* a block is replaced only when the bad-block table calls it bad */
 	for (i = 0; i < n; i++) {
 		e = le16(cxt + VFL_CXT_POOL_MAP + 2 * i);
 		if (e == VFL_POOL_FREE)
 			continue;
 		if (e < v->g.ce_blocks) {
-			if (!have_bbt || !vfl_bbt_good(bbt, e))
-				t[e] = VFL_LOST;
+			if (t[e] == VFL_GOOD)
+				t[e] = vfl_pool_block(v, i);
 		} else if (e > VFL_POOL_FREE) {
 			r = vfl_pool_block(v, i);
-			if (!have_bbt || !vfl_bbt_good(bbt, r))
-				t[r] = VFL_LOST;
+			t[r] = VFL_LOST;
 		} else {
 			LOG(v->ops, "vfl: CE%u: pool map entry %u is 0x%x\n", ce, i, e);
 			return -1;
 		}
-	}
-	/* the first reserve block listed for a bad block stands in for it */
-	for (i = 0; i < n; i++) {
-		e = le16(cxt + VFL_CXT_POOL_MAP + 2 * i);
-		if (e < v->g.ce_blocks && t[e] == VFL_LOST)
-			t[e] = vfl_pool_block(v, i);
 	}
 	return 0;
 }
@@ -316,12 +276,17 @@ int vfl_open(struct vfl *v, const struct nand_ops *ops, const struct nand_geom *
 	for (i = 0; i < 3; i++)
 		v->ftl_ctrl[i] = le16(top + VFL_CXT_FTL_CTRL + 2 * i);
 
-	if (le32(top + VFL_CXT_VENDOR) != 0x150011 && le32(top + VFL_CXT_VENDOR) != 0x100014) {			/* [V8] */
-		LOG(ops, "vfl: vendor type 0x%x: only 0x150011 is known here\n",
-		    le32(top + VFL_CXT_VENDOR));
+	if (!v->pool_start) {						/* [V8] */
+		LOG(ops, "vfl: invalid pool_start 0\n");
 		goto out;
 	}
-	v->g.ce_banks = 2;
+	v->g.ce_banks = v->g.ce_blocks / v->pool_start;
+	if ((v->g.ce_banks != 1 && v->g.ce_banks != 2) ||
+	    v->g.ce_blocks % v->g.ce_banks) {
+		LOG(ops, "vfl: unsupported bank layout (ce_blocks %u, pool_start %u, vendor 0x%x)\n",
+		    v->g.ce_blocks, v->pool_start, le32(top + VFL_CXT_VENDOR));
+		goto out;
+	}
 	v->g.banks = v->g.chip_enables * v->g.ce_banks;
 	v->g.stripe_pages = v->g.pages_per_block * v->g.banks;
 	v->g.bank_blocks = v->g.ce_blocks / v->g.ce_banks;
@@ -330,7 +295,16 @@ int vfl_open(struct vfl *v, const struct nand_ops *ops, const struct nand_geom *
 		LOG(ops, "vfl: a reserve pool from block %u of a bank does not fit\n", v->pool_start);
 		goto out;
 	}
-	v->reserved_per_bank = v->g.bank_blocks - v->pool_start;
+	{
+		uint32_t max_entries = v->g.ce_banks * (v->g.bank_blocks - v->pool_start);
+		uint32_t active = max_entries;
+		while (active > 0 && le16(top + VFL_CXT_POOL_MAP + 2 * (active - 1)) == 0)
+			active--;
+		if (active > 0 && active % v->g.ce_banks == 0)
+			v->reserved_per_bank = active / v->g.ce_banks;
+		else
+			v->reserved_per_bank = v->g.bank_blocks - v->pool_start;
+	}
 
 	for (ce = 0; ce < g->chip_enables; ce++) {
 		v->stand_in[ce] = ops->alloc(g->ce_blocks * sizeof(uint16_t));
